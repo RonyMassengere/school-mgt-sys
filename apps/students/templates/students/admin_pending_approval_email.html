@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<body style="font-family: Arial, sans-serif; line-height: 1.5; color: #333; padding: 20px;">
+    <div style="max-width: 500px; margin: 0 auto; border: 1px solid #e0e0e0; padding: 20px; border-radius: 6px;">
+        <h3 style="margin-top: 0; color: #0d6efd;">Pending Approval Notice</h3>
+        <p>Hello Admin,</p>
+        <p>Registrar <strong>{{ registrar_name }}</strong> has submitted new student profiles awaiting your review.</p>
+        
+        <div style="background-color: #f8f9fa; padding: 12px; border-left: 4px solid #0d6efd; margin: 15px 0;">
+            <p style="margin: 4px 0;"><strong>Batch Code:</strong> {{ batch_code }}</p>
+            <p style="margin: 4px 0;"><strong>Pending Profiles:</strong> {{ pending_count }} student(s)</p>
+        </div>
+
+        <p style="text-align: center; margin-top: 20px;">
+            <a href="{{ admin_review_url }}" style="background-color: #0d6efd; color: white; padding: 10px 18px; text-decoration: none; border-radius: 4px; font-weight: bold; display: inline-block;">
+                Review Pending Profiles
+            </a>
+        </p>
+    </div>
+</body>
+</html>
