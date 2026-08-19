@@ -1,4 +1,4 @@
-from rest_framework import serializers
+﻿from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils.html import escape
@@ -27,13 +27,13 @@ class StudentUserCreateSerializer(serializers.ModelSerializer):
     Performs field sanitization, structure validation, and uniqueness checks.
     """
     first_name = serializers.CharField(
-        max_length=150, 
+        max_length=150,
         required=True,
         validators=[NAME_REGEX],
         help_text="Student's official first name (e.g., Ronald)."
     )
     last_name = serializers.CharField(
-        max_length=150, 
+        max_length=150,
         required=True,
         validators=[NAME_REGEX],
         help_text="Student's official last/family name (e.g., Nsamba)."
@@ -53,7 +53,7 @@ class StudentUserCreateSerializer(serializers.ModelSerializer):
         fields = ['username', 'email', 'first_name', 'last_name', 'password']
         extra_kwargs = {
             'password': {
-                'write_only': True, 
+                'write_only': True,
                 'required': False,
                 'help_text': 'Optional initial password. Auto-generated if left blank.'
             }
@@ -246,31 +246,35 @@ class RegistrarStudentCreateSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         registrar = request.user if request else None
 
-        # Get or create active staging DRAFT batch for this Registrar
-        active_batch, _ = RegistrationBatch.objects.get_or_create(
-            created_by=registrar,
-            status='DRAFT'
+        # Acquire (or create) active staging DRAFT batch for this Registrar using a DB lock
+        # This reduces the race where multiple concurrent requests create duplicate DRAFT rows
+        batch = (
+            RegistrationBatch.objects.select_for_update()
+            .filter(created_by=registrar, status='DRAFT')
+            .first()
         )
+        if not batch:
+            batch = RegistrationBatch.objects.create(created_by=registrar, status='DRAFT')
 
         user_data = validated_data.pop('user')
         email = user_data['email']
         username = user_data.get('username') or email.split('@')[0]
         password = user_data.get('password') or User.objects.make_random_password()
 
-        # Create user account
-        user = User.objects.create_user(
-            username=username,
-            email=email,
-            first_name=user_data.get('first_name', ''),
-            last_name=user_data.get('last_name', ''),
-            password=password,
-            role='STUDENT' if hasattr(User, 'role') else None
-        )
+        # Create user account via standard helper; keep creation minimal and explicit
+        user_kwargs = {
+            'username': username,
+            'email': email,
+            'first_name': user_data.get('first_name', ''),
+            'last_name': user_data.get('last_name', ''),
+            'password': password,
+        }
+        user = User.objects.create_user(**user_kwargs)
 
         # Create student profile attached to staging batch
         student_profile = StudentProfile.objects.create(
             user=user,
-            batch=active_batch,
+            batch=batch,
             approval_status='DRAFT',
             **validated_data
         )
@@ -329,4 +333,4 @@ class StudentProfileSerializer(serializers.ModelSerializer):
 
 class SubmitBatchSerializer(serializers.Serializer):
     """Empty serializer for submit-batch action (no request body required)."""
-    pass        
+    pass

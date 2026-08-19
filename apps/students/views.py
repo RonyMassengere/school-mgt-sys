@@ -1,4 +1,4 @@
-from rest_framework import generics, status
+﻿from rest_framework import generics, status
 from rest_framework.response import Response
 from django.db import transaction
 from .models import StudentProfile, Enrollment
@@ -15,6 +15,7 @@ from .services import send_registrar_submission_admin_email
 
 # Import your custom role permissions
 from apps.accounts.permissions import IsAdminUser, IsRegistrar
+from django.contrib.auth import get_user_model
 
 from .models import RegistrationBatch, StudentProfile
 from .serializers import (
@@ -22,6 +23,8 @@ from .serializers import (
     StudentProfileSerializer,
     SubmitBatchSerializer
 )
+
+User = get_user_model()
 
 
 class RegistrarStudentViewSet(viewsets.ModelViewSet):
@@ -53,8 +56,30 @@ class RegistrarStudentViewSet(viewsets.ModelViewSet):
         """
         POST /api/v1/students/registrar/
         Supports single student JSON object OR an array [] of student objects.
+        Performs an upfront duplicate-email check across the full payload when many are posted.
         """
         is_many = isinstance(request.data, list)
+
+        # When bulk-posting, check for duplicate emails/usernames within the payload
+        if is_many:
+            emails = []
+            for idx, item in enumerate(request.data):
+                try:
+                    email = item.get('user', {}).get('email')
+                except Exception:
+                    email = None
+                if not email:
+                    return Response({"error": f"Item at index {idx} is missing user.email."}, status=status.HTTP_400_BAD_REQUEST)
+                normalized = email.strip().lower()
+                if normalized in emails:
+                    return Response({"error": f"Duplicate email '{normalized}' found in payload."}, status=status.HTTP_400_BAD_REQUEST)
+                emails.append(normalized)
+
+            # Check against existing users in DB
+            existing = User.objects.filter(email__in=emails).values_list('email', flat=True)
+            if existing:
+                return Response({"error": f"The following emails already exist: {', '.join(existing)}"}, status=status.HTTP_400_BAD_REQUEST)
+
         serializer = self.get_serializer(
             data=request.data,
             many=is_many,

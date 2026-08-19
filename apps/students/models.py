@@ -242,6 +242,9 @@ class StudentProfile(models.Model):
         now = timezone.now()
         year = self.admission_date.year if self.admission_date else now.year
 
+        # Keep generation and the actual save inside the same transaction so locks held by
+        # select_for_update() apply until the row is persisted. This avoids race conditions
+        # where two concurrent requests compute the same candidate and both commit.
         with transaction.atomic():
             if not self.student_number:
                 prefix = now.strftime("%Y%m")
@@ -263,8 +266,8 @@ class StudentProfile(models.Model):
                 self.student_number = f"{prefix}{seq:04d}"
 
             if not self.registration_number:
-                code = self.course_code.upper()
-                month = self.intake_month.upper()
+                code = self.course_code.upper() if self.course_code else "CSC"
+                month = self.intake_month.upper() if self.intake_month else "JAN"
                 reg_prefix = f"{code}/A/"
 
                 qs_reg = StudentProfile.objects.select_for_update().filter(
@@ -272,9 +275,16 @@ class StudentProfile(models.Model):
                     admission_date__year=year
                 )
                 seq_reg = qs_reg.count() + 1
-                self.registration_number = f"{code}/A/{seq_reg:03d}/{month}/{year}/"
+                # loop to avoid collisions (still under the same transaction lock)
+                while True:
+                    candidate = f"{code}/A/{seq_reg:03d}/{month}/{year}/"
+                    if not StudentProfile.objects.filter(registration_number=candidate).exists():
+                        self.registration_number = candidate
+                        break
+                    seq_reg += 1
 
-        super().save(*args, **kwargs)
+            # Perform the actual save while we still hold the DB lock(s)
+            super().save(*args, **kwargs)
 
 class Enrollment(models.Model):
     student = models.ForeignKey(StudentProfile, on_delete=models.CASCADE, related_name='enrollments')
