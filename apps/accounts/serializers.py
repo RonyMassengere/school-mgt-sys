@@ -1,6 +1,6 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
-from rest_framework import serializers
+from rest_framework import request, serializers
 from rest_framework.validators import UniqueValidator
 from .models import EmailVerificationToken
 from .services import send_verification_email
@@ -50,9 +50,11 @@ class UserCreateSerializer(serializers.ModelSerializer):
         style={'input_type': 'password'}
     )
 
+    is_approved = serializers.BooleanField(read_only=True, default=True)
+
     class Meta:
         model = User
-        fields = ('email', 'username', 'first_name', 'last_name', 'role', 'password')
+        fields = ('email', 'username', 'first_name', 'last_name', 'role', 'password', 'is_approved')
 
     def validate_password(self, value):
         validate_password(value)
@@ -63,12 +65,14 @@ class UserCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("A user with this email already exists.")
         return value
 
-    def create(self, validated_data):
+    def create(self, validated_data):                
         password = validated_data.pop('password')
         email = validated_data.get('email')
+        is_approved = validated_data.get('is_approved', True)
         user = User.objects.create_user(
             password=password,
             is_active=False,
+            is_approved=is_approved,
             **validated_data 
         )
 
@@ -76,24 +80,38 @@ class UserCreateSerializer(serializers.ModelSerializer):
 
 
 class EmailVerifySerializer(serializers.Serializer):
-    token = serializers.UUIDField()
+    token = serializers.UUIDField(required=True)
 
     def validate_token(self, value):
+        # Look up token by ID/Key
         try:
-            token = EmailVerificationToken.objects.get(id=value)
+            token_obj = EmailVerificationToken.objects.get(id=value)  # Adjust to key=value if using a string key
         except EmailVerificationToken.DoesNotExist:
-            raise serializers.ValidationError('Invalid token')
-        if not token.is_valid():
-            raise serializers.ValidationError('Token is expired or already used')
-        return token
+            raise serializers.ValidationError("Invalid or non-existent token.")
 
-    def save(self):
-        token = self.validated_data['token']
-        user = token.user
+        # Check expiration / usage status
+        if hasattr(token_obj, "is_valid") and not token_obj.is_valid():
+            raise serializers.ValidationError("Token is expired or has already been used.")
+
+        return token_obj
+
+    def save(self, **kwargs):
+        token_obj = self.validated_data["token"]
+        user = token_obj.user
+
+        # 1. Update BOTH active and approved flags
         user.is_active = True
-        user.save(update_fields=['is_active'])
-        token.mark_used()
+        user.is_approved = True
+        user.save(update_fields=["is_active", "is_approved"])
+
+        # 2. Mark token used (or delete if mark_used isn't defined)
+        if hasattr(token_obj, "mark_used"):
+            token_obj.mark_used()
+        else:
+            token_obj.delete()
+
         return user
+
 
 class ResendVerificationSerializer(serializers.Serializer):
     email = serializers.EmailField(required=True)

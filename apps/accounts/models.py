@@ -50,7 +50,8 @@ class User(AbstractUser):
     username = models.CharField(max_length=150, unique=True)
     email = models.EmailField('email address', unique=True)
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='STUDENT')
-    is_approved = models.BooleanField(default=True)
+    is_approved = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=False)
 
     objects = UserManager()
 

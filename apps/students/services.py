@@ -18,7 +18,7 @@ def _send_registrar_submission_admin_email_worker(batch, registrar):
 
         pending_count = batch.students.filter(approval_status='PENDING').count()
         domain = getattr(settings, 'SITE_URL', 'http://127.0.0.1:8000')
-        admin_review_url = f"{domain}/api/v1/students/admin-review/"
+        admin_review_url = f"{domain}/api/v1/students/admin/pending-summary/"
 
         context = {
             'registrar_name': registrar_name,

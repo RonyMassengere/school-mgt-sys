@@ -10,8 +10,11 @@ class IsAdminUser(permissions.BasePermission):
 class IsRegistrar(permissions.BasePermission):
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and (user.role in ['ADMIN', 'REGISTRAR'] or user.is_superuser))
-
+        return bool(
+            user and user.is_authenticated and (
+                user.role in ['ADMIN', 'REGISTRAR', 'admin', 'registrar'] or user.is_superuser
+            )
+        )
 
 class IsTeacher(permissions.BasePermission):
     def has_permission(self, request, view):

@@ -24,7 +24,8 @@ class CustomTokenObtainPairView(TokenObtainPairView):
 
 class UserCreateView(generics.CreateAPIView):
     serializer_class = UserCreateSerializer
-    permission_classes = [permissions.IsAuthenticated, IsRegistrar]
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+
 
 
 class CurrentUserView(APIView):
@@ -36,42 +37,36 @@ class CurrentUserView(APIView):
 
 
 class EmailVerifyView(APIView):
-  permission_classes = [AllowAny]
+    permission_classes = [AllowAny]
 
-  def get(self, request, *args, **kwargs):
-    # Extract token from query params (?token=<uuid>)
-    token_str = request.query_params.get('token')
-    if not token_str:
-      return Response(
-          {'token': ['Verification token parameter is required.']},
-          status=status.HTTP_400_BAD_REQUEST,
-      )
+    def _process_verification(self, token_str):
+        """Helper method to execute token validation and user activation."""
+        if not token_str:
+            return Response(
+                {"token": ["Verification token parameter is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-    serializer = EmailVerifySerializer(data={'token': token_str})
-    serializer.is_valid(raise_exception=True)
-    user = serializer.save()
+        serializer = EmailVerifySerializer(data={"token": token_str})
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
 
-    return Response(
-        {
-            'message': 'Email verified successfully! Your account is active.',
-            'email': user.email,
-        },
-        status=status.HTTP_200_OK,
-    )
+        return Response(
+            {
+                "message": "Email verified successfully! Your account is now active and approved.",
+                "email": user.email,
+                "username": user.username,
+            },
+            status=status.HTTP_200_OK,
+        )
 
-  def post(self, request, *args, **kwargs):
-    # Handle JSON payload {"token": "<uuid>"}
-    serializer = EmailVerifySerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
-    user = serializer.save()
+    def get(self, request, *args, **kwargs):
+        token_str = request.query_params.get("token")
+        return self._process_verification(token_str)
 
-    return Response(
-        {
-            'message': 'Email verified successfully! Your account is active.',
-            'email': user.email,
-        },
-        status=status.HTTP_200_OK,
-    )    
+    def post(self, request, *args, **kwargs):
+        token_str = request.data.get("token")
+        return self._process_verification(token_str)
 
 
 class ResendVerificationView(APIView):

@@ -8,8 +8,6 @@ from django.core.validators import FileExtensionValidator
 from .validators import (
     PHONE_REGEX,
     NATIONAL_ID_REGEX,
-    COURSE_CODE_REGEX,
-    INTAKE_MONTH_REGEX,
     validate_file_size_5mb,
     validate_image_file_2mb,
     validate_date_of_birth,
@@ -18,10 +16,25 @@ from .validators import (
 
 document_validator = FileExtensionValidator(allowed_extensions=['pdf', 'doc', 'docx'])
 
+
 def student_doc_path(instance, filename):
+    """Upload path for student documents.
+
+    Use `student_number` when present. If not yet assigned (first save), fall
+    back to a stable per-user folder (username or user id) so first-time file
+    uploads don't end up in a generic "temp" folder that is never moved.
+    """
     ext = filename.split('.')[-1]
     filename = f"{uuid.uuid4().hex[:10]}.{ext}"
-    identifier = instance.student_number or "temp"
+    # Prefer the assigned student_number. If not present, fall back to the
+    # user's username or id (user is created before StudentProfile in our flow).
+    if getattr(instance, 'student_number', None):
+        identifier = instance.student_number
+    else:
+        try:
+            identifier = instance.user.username or f"user_{instance.user.pk}"
+        except Exception:
+            identifier = "temp"
     return os.path.join('students', identifier, 'documents', filename)
 
 
@@ -32,25 +45,12 @@ class RegistrationBatch(models.Model):
         ('PROCESSED', 'Processed by Admin'),
     ]
 
-    batch_code = models.CharField(
-        max_length=32, 
-        unique=True, 
-        blank=True,
-        help_text="Auto-generated unique batch identification code (e.g., BATCH-2026-001)."
-    )
+    batch_code = models.CharField(max_length=32, unique=True, blank=True)
     created_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        related_name='created_batches',
-        help_text="The Registrar user account responsible for staging and submitting this batch."
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True,
+        related_name='created_batches'
     )
-    status = models.CharField(
-        max_length=16, 
-        choices=BATCH_STATUS, 
-        default='DRAFT',
-        help_text="DRAFT = Active working session. SUBMITTED = Sent to Admin for approval."
-    )
+    status = models.CharField(max_length=16, choices=BATCH_STATUS, default='DRAFT')
     created_at = models.DateTimeField(auto_now_add=True)
     submitted_at = models.DateTimeField(null=True, blank=True)
 
@@ -73,166 +73,52 @@ class StudentProfile(models.Model):
         ('REJECTED', 'Rejected'),
     ]
 
-    # --- Account Link & Batch Reference ---
     user = models.OneToOneField(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
-        related_name='student_profile',
-        help_text="Linked System User Account providing authentication credentials."
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='student_profile'
     )
     batch = models.ForeignKey(
-        RegistrationBatch,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='students',
-        help_text="Staging batch this student record belongs to during registration."
+        RegistrationBatch, on_delete=models.SET_NULL, null=True, blank=True, related_name='students'
     )
 
-    # --- Auto-Generated Identifiers ---
-    student_number = models.CharField(
-        max_length=15,
-        unique=True,
-        blank=True,
-        help_text="System auto-generated identifier in format: YYYYMMXXXX (e.g., 2026080001)."
+    student_number = models.CharField(max_length=15, unique=True, blank=True)
+    registration_number = models.CharField(max_length=64, unique=True, blank=True)
+
+    program = models.ForeignKey('academics.Program', on_delete=models.PROTECT, related_name='students', null=True)
+    current_class = models.ForeignKey(
+        'academics.Class', on_delete=models.SET_NULL, null=True, blank=True, related_name='students'
     )
-    registration_number = models.CharField(
-        max_length=64,
-        unique=True,
-        blank=True,
-        help_text="System auto-generated institutional registration code (e.g., CSC/A/001/JAN/2026/)."
+    admission_session = models.ForeignKey(
+        'academics.AcademicSession', on_delete=models.PROTECT, related_name='admitted_students',
+        null=True, blank=True
     )
 
-    # --- Academic Setup ---
-    course_code = models.CharField(
-        max_length=16, 
-        default="CSC", 
-        validators=[COURSE_CODE_REGEX],
-        help_text="Uppercase course abbreviation (e.g., CSC, BIT, BBA, DIT)."
-    )
-    intake_month = models.CharField(
-        max_length=8, 
-        default="JAN", 
-        validators=[INTAKE_MONTH_REGEX],
-        help_text="Three-letter intake month abbreviation (e.g., JAN, MAY, AUG)."
-    )
-    admission_date = models.DateField(
-        default=timezone.now,
-        validators=[validate_admission_date],
-        help_text="Official date of enrollment/admission (Format: YYYY-MM-DD)."
-    )
-    current_stream = models.ForeignKey(
-        'academics.ClassStream',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='students',
-        help_text="Assigned class stream/section (e.g., Year 1 Stream A)."
+    # admission_date is a DateField representing the student's admission date.
+    admission_date = models.DateField(null=True, blank=True, validators=[validate_admission_date])
+
+    # current_semester is explicitly separate from admission_date
+    current_semester = models.ForeignKey(
+        'academics.Semester', on_delete=models.SET_NULL, null=True, blank=True, related_name='students'
     )
 
-    # --- Photo & Bio Data ---
-    passport_photo = models.ImageField(
-        upload_to=student_doc_path, 
-        null=True, 
-        blank=True,
-        validators=[validate_image_file_2mb],
-        help_text="Upload official passport photo. Max size: 2MB. Formats: JPG, PNG."
-    )
-    date_of_birth = models.DateField(
-        null=True, 
-        blank=True,
-        validators=[validate_date_of_birth],
-        help_text="Student date of birth (Format: YYYY-MM-DD). Student must be at least 14 years old."
-    )
-    gender = models.CharField(
-        max_length=16, 
-        blank=True,
-        help_text="Biological gender as listed on official documents (e.g., MALE, FEMALE)."
-    )
-    national_id = models.CharField(
-        max_length=64, 
-        blank=True, 
-        null=True, 
-        unique=True,
-        validators=[NATIONAL_ID_REGEX],
-        help_text="National Identification Number (NIN) or Passport Number (8-20 alphanumeric characters)."
-    )
-    phone_number = models.CharField(
-        max_length=16, 
-        blank=True, 
-        validators=[PHONE_REGEX],
-        help_text="Primary phone number (e.g., +256700000000 or 0700000000)."
-    )
+    passport_photo = models.ImageField(upload_to=student_doc_path, null=True, blank=True, validators=[validate_image_file_2mb])
+    date_of_birth = models.DateField(null=True, blank=True, validators=[validate_date_of_birth])
+    gender = models.CharField(max_length=16, blank=True)
+    national_id = models.CharField(max_length=64, blank=True, null=True, unique=True, validators=[NATIONAL_ID_REGEX])
+    phone_number = models.CharField(max_length=16, blank=True, validators=[PHONE_REGEX])
 
-    # --- Academic Document Attachments ---
-    ple_document = models.FileField(
-        upload_to=student_doc_path,
-        validators=[document_validator, validate_file_size_5mb],
-        null=True,
-        blank=True,
-        help_text="Upload Primary Leaving Examination (PLE) Slip/Certificate. Max: 5MB (.pdf, .doc, .docx)."
-    )
-    uce_document = models.FileField(
-        upload_to=student_doc_path,
-        validators=[document_validator, validate_file_size_5mb],
-        null=True,
-        blank=True,
-        help_text="Upload Uganda Certificate of Education (UCE) Result Slip/Certificate. Max: 5MB (.pdf, .doc, .docx)."
-    )
-    uace_document = models.FileField(
-        upload_to=student_doc_path,
-        validators=[document_validator, validate_file_size_5mb],
-        null=True,
-        blank=True,
-        help_text="Upload Uganda Advanced Certificate of Education (UACE) Result Slip. Max: 5MB (.pdf, .doc, .docx)."
-    )
-    other_academic_documents = models.FileField(
-        upload_to=student_doc_path,
-        validators=[document_validator, validate_file_size_5mb],
-        null=True,
-        blank=True,
-        help_text="Upload additional diploma transcripts or certificates. Max: 5MB (.pdf, .doc, .docx)."
-    )
+    ple_document = models.FileField(upload_to=student_doc_path, validators=[document_validator, validate_file_size_5mb], null=True, blank=True)
+    uce_document = models.FileField(upload_to=student_doc_path, validators=[document_validator, validate_file_size_5mb], null=True, blank=True)
+    uace_document = models.FileField(upload_to=student_doc_path, validators=[document_validator, validate_file_size_5mb], null=True, blank=True)
+    other_academic_documents = models.FileField(upload_to=student_doc_path, validators=[document_validator, validate_file_size_5mb], null=True, blank=True)
 
-    # --- Guardian Info ---
-    guardian_name = models.CharField(
-        max_length=128, 
-        blank=True,
-        help_text="Full legal name of parent or legal guardian."
-    )
-    guardian_phone = models.CharField(
-        max_length=32, 
-        blank=True, 
-        validators=[PHONE_REGEX],
-        help_text="Primary phone number of parent or legal guardian."
-    )
-    guardian_email = models.EmailField(
-        blank=True, 
-        null=True,
-        help_text="Contact email address of parent or legal guardian."
-    )
+    guardian_name = models.CharField(max_length=128, blank=True)
+    guardian_phone = models.CharField(max_length=32, blank=True, validators=[PHONE_REGEX])
+    guardian_email = models.EmailField(blank=True, null=True)
 
-    # --- Approval System Metadata ---
-    approval_status = models.CharField(
-        max_length=16, 
-        choices=APPROVAL_STATUS, 
-        default='DRAFT',
-        help_text="Workflow status tracking progress from registration to approval."
-    )
+    approval_status = models.CharField(max_length=16, choices=APPROVAL_STATUS, default='DRAFT')
     approval_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    rejection_reason = models.TextField(
-        blank=True, 
-        null=True,
-        help_text="Reason provided by Administrator if registration is rejected."
-    )
-    approved_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='approved_students',
-        help_text="Admin user account that processed and approved this registration."
-    )
+    rejection_reason = models.TextField(blank=True, null=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='approved_students')
     approval_date = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
@@ -243,14 +129,11 @@ class StudentProfile(models.Model):
         year = self.admission_date.year if self.admission_date else now.year
 
         with transaction.atomic():
+            # generate student_number if missing
             if not self.student_number:
                 prefix = now.strftime("%Y%m")
                 last_student = (
-                    StudentProfile.objects
-                    .select_for_update()
-                    .filter(student_number__startswith=prefix)
-                    .order_by('-student_number')
-                    .first()
+                    StudentProfile.objects.select_for_update().filter(student_number__startswith=prefix).order_by('-student_number').first()
                 )
                 if last_student and last_student.student_number:
                     seq_str = last_student.student_number[len(prefix):]
@@ -262,28 +145,28 @@ class StudentProfile(models.Model):
                     seq = 1
                 self.student_number = f"{prefix}{seq:04d}"
 
+            # generate registration_number if missing; use program code and admission_session
             if not self.registration_number:
-                code = self.course_code.upper()
-                month = self.intake_month.upper()
+                code = (self.program.code if self.program and getattr(self.program, 'code', None) else "CSC").upper()
+                if self.admission_session and getattr(self.admission_session, 'start_date', None):
+                    month = self.admission_session.start_date.strftime('%b').upper()
+                else:
+                    month = 'JAN'
+
                 reg_prefix = f"{code}/A/"
 
-                qs_reg = StudentProfile.objects.select_for_update().filter(
-                    registration_number__startswith=reg_prefix,
-                    admission_date__year=year
-                )
-                seq_reg = qs_reg.count() + 1
-                self.registration_number = f"{code}/A/{seq_reg:03d}/{month}/{year}/"
+                seq_reg = (
+                    StudentProfile.objects.select_for_update()
+                    .filter(registration_number__startswith=reg_prefix, admission_date__year=year)
+                    .count()
+                ) + 1
 
-        super().save(*args, **kwargs)
+                while True:
+                    random_suffix = uuid.uuid4().hex[:4].upper()
+                    candidate_reg = f"{code}/A/{seq_reg:03d}/{month}/{year}/{random_suffix}"
+                    if not StudentProfile.objects.filter(registration_number=candidate_reg).exists():
+                        self.registration_number = candidate_reg
+                        break
+                    seq_reg += 1
 
-class Enrollment(models.Model):
-    student = models.ForeignKey(StudentProfile, on_delete=models.CASCADE, related_name='enrollments')
-    class_stream = models.ForeignKey('academics.ClassStream', on_delete=models.CASCADE, related_name='enrollments')
-    enrollment_date = models.DateField(default=timezone.now)
-    is_active = models.BooleanField(default=True)
-
-    class Meta:
-        unique_together = ('student', 'class_stream')
-
-    def __str__(self):
-        return f"{self.student.student_number} enrolled in {self.class_stream.name}"
+            super().save(*args, **kwargs)

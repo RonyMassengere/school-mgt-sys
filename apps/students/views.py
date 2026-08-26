@@ -1,17 +1,20 @@
 from rest_framework import generics, status
 from rest_framework.response import Response
 from django.db import transaction
-from .models import StudentProfile, Enrollment
 from rest_framework.permissions import IsAuthenticated
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
-from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
 from django.db import transaction
 from .services import send_registrar_submission_admin_email
+from apps.accounts.models import EmailVerificationToken  # Your token model
+from apps.accounts.services import send_verification_email
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework.authentication import SessionAuthentication
+
 
 # Import your custom role permissions
 from apps.accounts.permissions import IsAdminUser, IsRegistrar
@@ -25,7 +28,15 @@ from .serializers import (
 
 
 class RegistrarStudentViewSet(viewsets.ModelViewSet):
+    # Base endpoint: /api/v1/students/registrar/
+    # POST   /api/v1/students/registrar/       Create one or more students.
+    # GET    /api/v1/students/registrar/       List registrar's draft students.
+    # GET    /api/v1/students/registrar/<id>/ Retrieve one draft student.
+    # PUT    /api/v1/students/registrar/<id>/ Update one draft student.
+    # PATCH  /api/v1/students/registrar/<id>/ Partially update one draft student.
+    # DELETE /api/v1/students/registrar/<id>/ Delete one draft student.
     permission_classes = [permissions.IsAuthenticated, IsRegistrar]
+    authentication_classes = [JWTAuthentication]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
     queryset = StudentProfile.objects.all()
     serializer_class = StudentProfileSerializer
@@ -38,7 +49,7 @@ class RegistrarStudentViewSet(viewsets.ModelViewSet):
         return StudentProfile.objects.filter(
             batch__created_by=user,
             batch__status='DRAFT'
-        ).select_related('user', 'batch', 'current_stream')
+        ).select_related('user', 'batch', 'current_class')
 
     def get_serializer_class(self):
         # Standard POST (create) uses the creation serializer
@@ -52,9 +63,46 @@ class RegistrarStudentViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         """
         POST /api/v1/students/registrar/
-        Supports single student JSON object OR an array [] of student objects.
+        Create a single student or an array of students in the registrar's
+        active draft batch.
         """
         is_many = isinstance(request.data, list)
+
+        # Pre-check for duplicate emails/usernames within a batch payload
+        if is_many:
+            emails = []
+            usernames = []
+            for item in request.data:
+                user = item.get('user') or {}
+                email = (user.get('email') or '').strip().lower()
+                username = (user.get('username') or '').strip().lower()
+                if email:
+                    emails.append(email)
+                if username:
+                    usernames.append(username)
+
+            dup_emails = {e for e in emails if emails.count(e) > 1}
+            dup_usernames = {u for u in usernames if usernames.count(u) > 1}
+            if dup_emails or dup_usernames:
+                return Response({
+                    'detail': 'Duplicate emails or usernames present in payload.',
+                    'duplicate_emails': list(dup_emails),
+                    'duplicate_usernames': list(dup_usernames)
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            # Also check against DB for existing emails/usernames to provide
+            # a clear error before attempting creation.
+            from django.contrib.auth import get_user_model
+            User = get_user_model()
+            existing_emails = set(User.objects.filter(email__in=emails).values_list('email', flat=True)) if emails else set()
+            existing_usernames = set(User.objects.filter(username__in=usernames).values_list('username', flat=True)) if usernames else set()
+            if existing_emails or existing_usernames:
+                return Response({
+                    'detail': 'Some emails or usernames in the payload already exist in the system.',
+                    'existing_emails': list(existing_emails),
+                    'existing_usernames': list(existing_usernames)
+                }, status=status.HTTP_400_BAD_REQUEST)
+
         serializer = self.get_serializer(
             data=request.data,
             many=is_many,
@@ -78,18 +126,13 @@ class RegistrarStudentViewSet(viewsets.ModelViewSet):
     def submit_batch(self, request):
         """
         POST /api/v1/students/registrar/submit-batch/
-        Submits active DRAFT batch to PENDING and notifies Admin via background email.
+        Submit the registrar's active draft batch for admin approval.
         """
-        try:
-            batch = RegistrationBatch.objects.get(
-                created_by=request.user, 
-                status='DRAFT'
-            )
-        except RegistrationBatch.DoesNotExist:
-            return Response(
-                {"error": "No active draft batch found to submit."}, 
-                status=status.HTTP_404_NOT_FOUND
-            )
+        # Lock any draft batch row to avoid concurrent submit races.
+        with transaction.atomic():
+            batch = RegistrationBatch.objects.select_for_update().filter(created_by=request.user, status='DRAFT').first()
+            if not batch:
+                return Response({"error": "No active draft batch found to submit."}, status=status.HTTP_404_NOT_FOUND)
 
         staged_students = batch.students.filter(approval_status='DRAFT')
         student_count = staged_students.count()
@@ -115,28 +158,37 @@ class RegistrarStudentViewSet(viewsets.ModelViewSet):
             "total_submitted": student_count
         }, status=status.HTTP_200_OK)
 
-    
-class AdminStudentReviewViewSet(viewsets.ReadOnlyModelViewSet):
+
+class AdminStudentViewSet(viewsets.ModelViewSet):
     """
-    API Endpoints restricted to Administrators:
-    - View submitted batches awaiting approval
-    - Review individual/batch student profiles and documents
-    - Approve or reject registrations
+    API endpoints restricted to administrators:
+    - /api/v1/students/admin/                         List pending students.
+    - /api/v1/students/admin/<id>/                    Retrieve/update/delete a student.
+    - /api/v1/students/admin/pending-summary/         Show pending batch counts.
+    - /api/v1/students/admin/batch/<batch_id>/students/ List a submitted batch's students.
+    - /api/v1/students/admin/<id>/approve-student/    Approve one student.
+    - /api/v1/students/admin/<id>/reject-student/     Reject one student.
+    - /api/v1/students/admin/approve-batch/<batch_id>/ Approve an entire batch.
     """
-    # Restricted strictly to authenticated users with Admin role
     permission_classes = [permissions.IsAuthenticated, IsAdminUser]
     serializer_class = StudentProfileSerializer
+    authentication_classes = [JWTAuthentication, SessionAuthentication]
 
     def get_queryset(self):
         """Returns all students across all submitted batches awaiting approval."""
         return StudentProfile.objects.filter(
             approval_status='PENDING'
-        ).select_related('user', 'batch', 'current_stream')
+        ).select_related('user', 'batch', 'current_class')
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return RegistrarStudentCreateSerializer
+        return StudentProfileSerializer
 
     # --- 1. Dashboard Counter & Pending Batches Overview ---
     @action(detail=False, methods=['get'], url_path='pending-summary')
     def pending_summary(self, request):
-        """GET /api/v1/students/admin/pending-summary/"""
+        """GET /api/v1/students/admin/pending-summary/ - Pending batch summary."""
         pending_batches = RegistrationBatch.objects.filter(status='SUBMITTED').prefetch_related('students')
         pending_students_count = StudentProfile.objects.filter(approval_status='PENDING').count()
 
@@ -156,33 +208,64 @@ class AdminStudentReviewViewSet(viewsets.ReadOnlyModelViewSet):
             "batches": batch_list
         }, status=status.HTTP_200_OK)
 
-    # --- 2. Approve Single Student ---
+    #---- View Studnets in a specific batch ----
+    @action(detail=False, methods=['get'], url_path='batch/(?P<batch_id>\d+)/students')
+    def view_batch_students(self, request, batch_id=None):
+        """GET /api/v1/students/admin/batch/<batch_id>/students/ - View batch students."""
+        try:
+            batch = RegistrationBatch.objects.get(pk=batch_id, status='SUBMITTED')
+        except RegistrationBatch.DoesNotExist:
+            return Response({"error": "Submitted batch not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        students = batch.students.filter(approval_status='PENDING')
+        serializer = self.get_serializer(students, many=True)
+        return Response({
+            "batch_code": batch.batch_code,
+            "total_pending_students": students.count(),
+            "students": serializer.data
+        }, status=status.HTTP_200_OK)
+    
+
+    # --- 2. Approve Single Student & Send Email ---
     @action(detail=True, methods=['post'], url_path='approve-student')
     def approve_student(self, request, pk=None):
-        """POST /api/v1/students/admin/<id>/approve-student/"""
+        """POST /api/v1/students/admin/<id>/approve-student/ - Approve a student."""
         student = self.get_object()
-        student.approval_status = 'APPROVED'
-        student.approved_by = request.user
-        student.approval_date = timezone.now()
-        student.rejection_reason = None
-        student.save()
 
-        # Update parent batch status if all students in batch are processed
-        batch = student.batch
-        if batch and not batch.students.filter(approval_status='PENDING').exists():
-            batch.status = 'PROCESSED'
-            batch.save()
+        with transaction.atomic():
+            student.approval_status = 'APPROVED'
+            student.approved_by = request.user
+            student.approval_date = timezone.now()
+            student.rejection_reason = None
+            student.save()
+
+            #update user linked to aacount
+            user = student.user
+            user.is_approved = True
+            
+
+            # Update parent batch status if all students in batch are processed
+            batch = student.batch
+            if batch and not batch.students.filter(approval_status='PENDING').exists():
+                batch.status = 'PROCESSED'
+                batch.save()
+
+            # Create token & dispatch verification email using accounts app service
+            EmailVerificationToken.objects.filter(user=student.user).delete()
+            token = EmailVerificationToken.objects.create(user=student.user)
+        send_verification_email(user=student.user, token=token)
 
         return Response({
-            "message": f"Student '{student.user.get_full_name()}' approved successfully.",
+            "message": f"Student '{student.user.get_full_name()}' approved successfully and verification email sent.",
             "student_number": student.student_number,
-            "approval_status": student.approval_status
+            "approval_status": student.approval_status,
+            "email": student.user.email
         }, status=status.HTTP_200_OK)
 
     # --- 3. Reject Single Student ---
     @action(detail=True, methods=['post'], url_path='reject-student')
     def reject_student(self, request, pk=None):
-        """POST /api/v1/students/admin/<id>/reject-student/"""
+        """POST /api/v1/students/admin/<id>/reject-student/ - Reject a student."""
         student = self.get_object()
         reason = request.data.get('reason', 'Documents failed verification criteria.')
 
@@ -190,6 +273,7 @@ class AdminStudentReviewViewSet(viewsets.ReadOnlyModelViewSet):
         student.rejection_reason = reason
         student.approved_by = request.user
         student.approval_date = timezone.now()
+        student.is_approved = False
         student.save()
 
         return Response({
@@ -198,10 +282,10 @@ class AdminStudentReviewViewSet(viewsets.ReadOnlyModelViewSet):
             "approval_status": student.approval_status
         }, status=status.HTTP_200_OK)
 
-    # --- 4. Approve Entire Batch at Once ---
+    # --- 4. Approve Entire Batch & Dispatch Emails in Bulk ---
     @action(detail=False, methods=['post'], url_path='approve-batch/(?P<batch_id>\d+)')
     def approve_batch(self, request, batch_id=None):
-        """POST /api/v1/students/admin/approve-batch/<batch_id>/"""
+        """POST /api/v1/students/admin/approve-batch/<batch_id>/ - Approve a batch."""
         try:
             batch = RegistrationBatch.objects.get(pk=batch_id, status='SUBMITTED')
         except RegistrationBatch.DoesNotExist:
@@ -210,16 +294,38 @@ class AdminStudentReviewViewSet(viewsets.ReadOnlyModelViewSet):
         pending_students = batch.students.filter(approval_status='PENDING')
         updated_count = pending_students.count()
 
-        pending_students.update(
-            approval_status='APPROVED',
-            approved_by=request.user,
-            approval_date=timezone.now()
-        )
+        if updated_count == 0:
+            return Response({"error": "No pending students found in this batch."}, status=status.HTTP_400_BAD_REQUEST)
 
-        batch.status = 'PROCESSED'
-        batch.save()
+        with transaction.atomic():
+            # Iterate through each student to assign tokens and spawn background emails
+            for student in pending_students:
+                student.approval_status = 'APPROVED'
+                student.approved_by = request.user
+                student.approval_date = timezone.now()
+                student.is_approved = True
+                student.save()
+
+                # 2. Update User Account
+                user = student.user
+                user.is_approved = True
+                user.save()
+
+                # 3. Clean up old tokens first to prevent UNIQUE constraint failure
+                EmailVerificationToken.objects.filter(user=user).delete()
+                token = EmailVerificationToken.objects.create(user=user)
+
+                # 4. Queue or send email
+                send_verification_email(user=user, token=token)
+
+                
+
+
+            batch.status = 'PROCESSED'
+            batch.save()
 
         return Response({
-            "message": f"Successfully approved all {updated_count} student(s) in batch '{batch.batch_code}'.",
-            "batch_code": batch.batch_code
+            "message": f"Successfully approved all {updated_count} student(s) in batch '{batch.batch_code}' and dispatched verification emails.",
+            "batch_code": batch.batch_code,
+            "total_approved": updated_count
         }, status=status.HTTP_200_OK)

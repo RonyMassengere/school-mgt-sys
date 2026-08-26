@@ -39,22 +39,19 @@ INSTALLED_APPS = [
 
     'rest_framework',
     'corsheaders',
+    'django_filters',
 
     'apps.accounts',
     'apps.academics',
-    'apps.teachers',
-        'apps.students',
-        'apps.grading',
-        'apps.finance',
-        'apps.attendance',
-        'apps.audit',
+    'apps.students',
+    'apps.audit',
+   
     'rest_framework_simplejwt.token_blacklist',
 ]
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
-    'apps.audit.middleware.AuditMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
